@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -14,7 +15,7 @@ public sealed class CloudflareR2WorkerObjectStore : ICloudflareR2ObjectStore
 {
     private readonly System.Net.Http.HttpClient _http;
     private readonly Uri _endpoint;
-    private readonly string _apiKey;
+    private readonly AuthenticationHeaderValue _authorization;
 
     public CloudflareR2WorkerObjectStore(System.Net.Http.HttpClient httpClient, Uri endpoint, string apiKey)
     {
@@ -25,13 +26,13 @@ public sealed class CloudflareR2WorkerObjectStore : ICloudflareR2ObjectStore
             throw new ArgumentException("The R2 gateway must be an absolute HTTPS URL without credentials, query or fragment.", nameof(endpoint));
         _http = httpClient;
         _endpoint = new Uri(endpoint.AbsoluteUri.TrimEnd('/') + "/");
-        _apiKey = apiKey;
+        _authorization = new AuthenticationHeaderValue("Bearer", apiKey);
     }
 
     private HttpRequestMessage Request(HttpMethod method, string suffix)
     {
         var request = new HttpRequestMessage(method, new Uri(_endpoint.AbsoluteUri + suffix));
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+        request.Headers.Authorization = _authorization;
         return request;
     }
 
@@ -39,13 +40,10 @@ public sealed class CloudflareR2WorkerObjectStore : ICloudflareR2ObjectStore
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
         // Encode segments individually so object-key slashes survive, but never allow URI dot-segment normalization.
-        string[] parts = key.Split('/');
-        for (int i = 0; i < parts.Length; i++)
-        {
-            if (parts[i] is "" or "." or "..") throw new ArgumentException("Object keys cannot contain empty or dot segments.", nameof(key));
-            parts[i] = Uri.EscapeDataString(parts[i]);
-        }
-        return string.Join('/', parts);
+        foreach (Range range in key.AsSpan().Split('/'))
+            if (key.AsSpan(range) is "" or "." or "..")
+                throw new ArgumentException("Object keys cannot contain empty or dot segments.", nameof(key));
+        return Uri.EscapeDataString(key).Replace("%2F", "/", StringComparison.Ordinal);
     }
 
     private static string ETag(HttpResponseMessage response) =>
@@ -60,15 +58,38 @@ public sealed class CloudflareR2WorkerObjectStore : ICloudflareR2ObjectStore
         response.EnsureSuccessStatusCode();
         string etag = ETag(response);
         await using Stream input = await response.Content.ReadAsStreamAsync(cancellationToken);
-        using var output = new MemoryStream();
-        var buffer = new byte[Math.Min(maxBytes, 81920)];
-        int count;
-        while ((count = await input.ReadAsync(buffer, cancellationToken)) != 0)
+        // Fill the final array directly for known lengths, but still enforce the limit on actual bytes.
+        byte[]? initial = null;
+        if (response.Content.Headers.ContentLength is long length && length >= 0 && length <= Math.Min(maxBytes, 16 * 1024 * 1024))
         {
-            if (output.Length + count > maxBytes) throw new InvalidDataException("R2 object exceeds the configured byte limit.");
-            output.Write(buffer, 0, count);
+            initial = GC.AllocateUninitializedArray<byte>((int)length);
+            int read = await input.ReadAtLeastAsync(initial, initial.Length, throwOnEndOfStream: false, cancellationToken);
+            if (read < initial.Length)
+                return new CloudflareR2Object(initial[..read], etag);
         }
-        return new CloudflareR2Object(output.ToArray(), etag);
+
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(Math.Min(maxBytes, 65536));
+        try
+        {
+            int count = await input.ReadAsync(buffer, cancellationToken);
+            if (count == 0) return new CloudflareR2Object(initial ?? [], etag);
+            int offset = initial?.Length ?? 0;
+            if (count > maxBytes - offset) throw new InvalidDataException("R2 object exceeds the configured byte limit.");
+            using var output = new MemoryStream(offset + count);
+            if (initial != null) output.Write(initial);
+            do
+            {
+                if (count > maxBytes - output.Length) throw new InvalidDataException("R2 object exceeds the configured byte limit.");
+                output.Write(buffer, 0, count);
+                count = await input.ReadAsync(buffer, cancellationToken);
+            } while (count != 0);
+            byte[] bytes = output.Length == output.Capacity ? output.GetBuffer() : output.ToArray();
+            return new CloudflareR2Object(bytes, etag);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
     }
 
     public async ValueTask<string?> Write(string key, ReadOnlyMemory<byte> content, string? expectedETag = null, CancellationToken cancellationToken = default)
