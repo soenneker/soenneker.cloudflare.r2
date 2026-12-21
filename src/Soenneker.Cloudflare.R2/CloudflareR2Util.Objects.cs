@@ -27,7 +27,7 @@ public sealed partial class CloudflareR2Util
     {
         CloudflareOpenApiClient client = await GetClient(apiKey, cancellationToken).NoSync();
         return await client.Accounts[accountId].R2.Buckets[bucketName].Objects.GetAsync(
-            config => configureQuery?.Invoke(config.QueryParameters), cancellationToken).NoSync();
+            configureQuery is null ? null : config => configureQuery(config.QueryParameters), cancellationToken).NoSync();
     }
 
     private static WithObjectKeyItemRequestBuilder GetObjectBuilder(CloudflareOpenApiClient client, string accountId, string bucketName, string objectKey)
@@ -48,7 +48,7 @@ public sealed partial class CloudflareR2Util
 
         // Kiota escapes the whole key as one template parameter. R2 requires literal slash separators.
         string collectionUrl = objects.ToGetRequestInformation().URI.AbsoluteUri;
-        string keyPath = Uri.EscapeDataString(objectKey).Replace("%2F", "/", StringComparison.Ordinal);
+        string keyPath = R2ObjectKey.Escape(objectKey);
         return item.WithUrl($"{collectionUrl}/{keyPath}");
     }
     public async ValueTask<Stream?> GetObject(string accountId, string bucketName, string objectKey, string? apiKey = null, CancellationToken cancellationToken = default)

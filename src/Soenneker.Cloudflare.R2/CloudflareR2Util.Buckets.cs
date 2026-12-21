@@ -16,7 +16,7 @@ public sealed partial class CloudflareR2Util
         string? apiKey = null, CancellationToken cancellationToken = default)
     {
         CloudflareOpenApiClient client = await GetClient(apiKey, cancellationToken).NoSync();
-        return await client.Accounts[accountId].R2.Buckets.GetAsync(config => configureQuery?.Invoke(config.QueryParameters), cancellationToken).NoSync();
+        return await client.Accounts[accountId].R2.Buckets.GetAsync(configureQuery is null ? null : config => configureQuery(config.QueryParameters), cancellationToken).NoSync();
     }
 
     public async ValueTask<R2CreateBucket200Response?> CreateBucket(string accountId, R2CreateBucketRequest request, string? apiKey = null, CancellationToken cancellationToken = default)

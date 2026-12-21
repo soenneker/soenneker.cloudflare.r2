@@ -43,7 +43,7 @@ public sealed class CloudflareR2WorkerObjectStore : ICloudflareR2ObjectStore
         foreach (Range range in key.AsSpan().Split('/'))
             if (key.AsSpan(range) is "" or "." or "..")
                 throw new ArgumentException("Object keys cannot contain empty or dot segments.", nameof(key));
-        return Uri.EscapeDataString(key).Replace("%2F", "/", StringComparison.Ordinal);
+        return R2ObjectKey.Escape(key);
     }
 
     private static string ETag(HttpResponseMessage response) =>
